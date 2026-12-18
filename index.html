@@ -66,7 +66,7 @@ textarea{min-height:180px}
   <p class="small">Consejo: apoya el celular a unos 30–40 cm, con buena luz frente a tu cara, y mueve los ojos más que la cabeza.</p>
 </section>
 
-<div id="bar" class="hide"><span id="st">Iniciando…</span><button class="ghost" id="bcal">Calibrar</button><button class="ghost" id="bpause">Pausa</button><button class="ghost" id="bback">Texto</button></div>
+<div id="bar" class="hide"><span id="st">Iniciando…</span><button class="ghost" id="bminus" aria-label="Letra más chica">A−</button><button class="ghost" id="bplus" aria-label="Letra más grande">A+</button><button class="ghost" id="bcal">Calibrar</button><button class="ghost" id="bpause">Pausa</button><button class="ghost" id="bback">Texto</button></div>
 <article id="reader" class="hide"></article>
 <div id="dot" class="hide"></div>
 <div id="sheet" class="hide"><h2 id="sh"></h2><p id="sp"></p><div id="alts"></div><button class="ghost" id="sclose">Cerrar</button></div>
@@ -90,26 +90,45 @@ const BLINK_ON=.5,BMIN=.05,BMAX=.4,GAP=.65,LONG=1.2,SMOOTH=.22;
 const VER='0.10.14',CDN=`https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VER}`;
 const MODEL='https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
 
-let lmk=null,video=$('cam'),feat=null,gaze=null,W=null,paused=false,busy=false,calib=null,words=[],cur=null,lastTs=-1,dwell=0;
+let blinkScore=0,lmk=null,video=$('cam'),feat=null,gaze=null,W=null,paused=false,busy=false,calib=null,words=[],cur=null,lastTs=-1,dwell=0;
 const st=t=>$('st').textContent=t;
 
 // ---- rasgos del ojo ----
-function features(lm){
+// Iris dentro del ojo (corregido por la rotación de los ojos) + pose 3D real de la cabeza
+function features(lm,M){
   const p=i=>[lm[i].x,lm[i].y],sub=(a,b)=>[a[0]-b[0],a[1]-b[1]],len=v=>Math.hypot(v[0],v[1])+1e-6,dot=(a,b)=>a[0]*b[0]+a[1]*b[1];
-  const ratio=(ir,a,b,t,bo)=>{const A=p(a),B=p(b),w=len(sub(B,A)),ax=[(B[0]-A[0])/w,(B[1]-A[1])/w];
-    const rx=dot(sub(p(ir),A),ax)/w,h=len(sub(p(bo),p(t)));return[rx,(p(ir)[1]-(p(t)[1]+p(bo)[1])/2)/h]};
+  const ratio=(ir,a,b,t,bo)=>{const A=p(a),B=p(b),w=len(sub(B,A)),ax=[(B[0]-A[0])/w,(B[1]-A[1])/w],ay=[-ax[1],ax[0]];
+    const T=p(t),Bo=p(bo),mid=[(T[0]+Bo[0])/2,(T[1]+Bo[1])/2],h=len(sub(Bo,T));
+    return[dot(sub(p(ir),A),ax)/w,dot(sub(p(ir),mid),ay)/h,h/w]};
   const l=ratio(468,33,133,159,145),r=ratio(473,362,263,386,374);
-  const n=p(1),fh=len(sub(p(152),p(10))),mx=(lm[33].x+lm[263].x)/2,my=(lm[33].y+lm[263].y)/2;
-  return[(l[0]+r[0])/2,(l[1]+r[1])/2,(n[0]-mx)/fh,(n[1]-my)/fh,n[0],n[1]];
+  // apertura del párpado: al mirar abajo el ojo se cierra un poco, es buena señal vertical
+  const open=(l[2]+r[2])/2;
+  let yaw=0,pitch=0,tx=0,ty=0,tz=0;
+  if(M){yaw=Math.atan2(M[8],M[10]);pitch=Math.asin(Math.max(-1,Math.min(1,-M[9])));tx=M[12]/10;ty=M[13]/10;tz=M[14]/30}
+  else{const n=p(1),fh=len(sub(p(152),p(10))),mx=(lm[33].x+lm[263].x)/2,my=(lm[33].y+lm[263].y)/2;yaw=(n[0]-mx)/fh;pitch=(n[1]-my)/fh;tx=n[0];ty=n[1]}
+  return[(l[0]+r[0])/2,(l[1]+r[1])/2,open,yaw,pitch,tx,ty,tz];
 }
-const poly=([x,y,hx,hy,nx,ny])=>[1,x,y,hx,hy,nx,ny,x*y,x*x,y*y,x*hx,y*hy];
+const poly=([x,y,o,yw,pt,tx,ty,tz])=>[1,x,y,o,yw,pt,tx,ty,tz,x*x,y*y,x*y,x*yw,y*pt,o*y];
+// Filtro "One Euro": suave cuando la mirada está quieta, rápido cuando salta de renglón
+function oneEuro(minCut=1.2,beta=.02,dCut=1){let x=null,dx=0,t0=0;const a=(c,dt)=>1/(1+1/(2*Math.PI*c*dt));
+  return(v,t)=>{if(x===null){x=v;t0=t;return v}const dt=Math.max(t-t0,1/120);t0=t;const d=(v-x)/dt;dx+=a(dCut,dt)*(d-dx);x+=a(minCut+beta*Math.abs(dx),dt)*(v-x);return x}}
+let fX=oneEuro(),fY=oneEuro();
 function solve(A,b){const n=b.length,M=A.map((r,i)=>[...r,b[i]]);
   for(let i=0;i<n;i++){let m=i;for(let k=i+1;k<n;k++)if(Math.abs(M[k][i])>Math.abs(M[m][i]))m=k;[M[i],M[m]]=[M[m],M[i]];
     for(let k=i+1;k<n;k++){const f=M[k][i]/M[i][i];for(let j=i;j<=n;j++)M[k][j]-=f*M[i][j]}}
   const x=Array(n).fill(0);for(let i=n-1;i>=0;i--){let s=M[i][n];for(let j=i+1;j<n;j++)s-=M[i][j]*x[j];x[i]=s/M[i][i]}return x}
-function fit(F,T){const A=F.map(poly),k=A[0].length,AtA=[...Array(k)].map((_,i)=>[...Array(k)].map((_,j)=>A.reduce((s,r)=>s+r[i]*r[j],0)+(i===j?1e-3:0)));
-  const rhs=c=>[...Array(k)].map((_,i)=>A.reduce((s,r,n)=>s+r[i]*T[n][c],0));return[solve(AtA,rhs(0)),solve(AtA,rhs(1))]}
-const predict=f=>{const a=poly(f);return W.map(w=>a.reduce((s,v,i)=>s+v*w[i],0))};
+let NM=null,calF=[],calT=[],corr=[];
+const norm=f=>f.map((v,i)=>(v-NM.mu[i])/NM.sd[i]);
+function fit(F,T,Wt){
+  const n=F.length,d=F[0].length;NM={mu:[],sd:[]};
+  for(let i=0;i<d;i++){const c=F.map(f=>f[i]),m=c.reduce((a,b)=>a+b,0)/n;NM.mu.push(m);NM.sd.push(Math.sqrt(c.reduce((a,b)=>a+(b-m)**2,0)/n)||1)}
+  const A=F.map(f=>poly(norm(f))),k=A[0].length,w=Wt||A.map(()=>1);
+  const AtA=[...Array(k)].map((_,i)=>[...Array(k)].map((_,j)=>A.reduce((s,r,q)=>s+w[q]*r[i]*r[j],0)+(i===j&&i>0?.5:0)));
+  const rhs=c=>[...Array(k)].map((_,i)=>A.reduce((s,r,q)=>s+w[q]*r[i]*T[q][c],0));return[solve(AtA,rhs(0)),solve(AtA,rhs(1))]}
+const predict=f=>{const a=poly(norm(f));return W.map(w=>a.reduce((s,v,i)=>s+v*w[i],0))};
+// recalibración silenciosa: cada vez que tocas o eliges una palabra, aprende de ese punto
+function refit(){if(calF.length<9)return;const F=[...calF,...corr.map(c=>c[0])],T=[...calT,...corr.map(c=>c[1])];W=fit(F,T,[...calF.map(()=>1),...corr.map(()=>2.5)])}
+function learn(w){if(!feat||!W)return;const b=w.getBoundingClientRect();corr.push([feat.slice(),[b.left+b.width/2,b.top+b.height/2]]);if(corr.length>40)corr.shift();refit();st('Ajuste aprendido ('+corr.length+')')}
 const median=arr=>arr[0].map((_,i)=>{const s=arr.map(r=>r[i]).sort((a,b)=>a-b);return s[s.length>>1]});
 
 // ---- parpadeos ----
@@ -127,7 +146,7 @@ $('go').onclick=async()=>{
     if(!video.srcObject){video.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:{ideal:640},height:{ideal:480}},audio:false});await video.play()}
     if(!lmk){const {FilesetResolver,FaceLandmarker}=await import(`${CDN}/vision_bundle.mjs`);
       const fs=await FilesetResolver.forVisionTasks(`${CDN}/wasm`);
-      lmk=await FaceLandmarker.createFromOptions(fs,{baseOptions:{modelAssetPath:MODEL,delegate:'GPU'},runningMode:'VIDEO',outputFaceBlendshapes:true,numFaces:1})}
+      lmk=await FaceLandmarker.createFromOptions(fs,{baseOptions:{modelAssetPath:MODEL,delegate:'GPU'},runningMode:'VIDEO',outputFaceBlendshapes:true,outputFacialTransformationMatrixes:true,numFaces:1})}
   }catch(e){$('err').textContent=(e.name==='NotAllowedError'?'Permite el acceso a la cámara. ':'No se pudo iniciar: ')+(e.message||e)+' — Debe abrirse desde una dirección https.';$('go').disabled=false;$('go').textContent='Empezar y calibrar';return}
   render(txt);$('setup').classList.add('hide');['bar','reader'].forEach(i=>$(i).classList.remove('hide'));
   $('go').disabled=false;$('go').textContent='Empezar y calibrar';
@@ -136,7 +155,7 @@ $('go').onclick=async()=>{
 function render(t){
   $('reader').innerHTML=t.split(/\n\s*\n/).map(p=>'<p>'+p.split(/(\s+)/).map(w=>/\S/.test(w)?`<span class="w">${w.replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';')}</span>`:w).join('')+'</p>').join('');
   words=[...document.querySelectorAll('#reader .w')];
-  words.forEach(s=>s.onclick=()=>{select(s);lookup(false)});
+  words.forEach(s=>s.onclick=()=>{learn(s);select(s);lookup(false)});
 }
 
 // ---- bucle ----
@@ -145,12 +164,12 @@ function loop(){
   if(video.readyState>=2&&video.currentTime!==lastTs){lastTs=video.currentTime;
     const r=lmk.detectForVideo(video,performance.now());
     if(r.faceLandmarks?.length){
-      feat=features(r.faceLandmarks[0]);
+      feat=features(r.faceLandmarks[0],r.facialTransformationMatrixes?.[0]?.data);
       const bs={};r.faceBlendshapes[0].categories.forEach(c=>bs[c.categoryName]=c.score);
-      const s=Math.min(bs.eyeBlinkLeft||0,bs.eyeBlinkRight||0),t=performance.now()/1000;
+      const s=Math.min(bs.eyeBlinkLeft||0,bs.eyeBlinkRight||0),t=performance.now()/1000;blinkScore=s;
       if(!calib)blink.update(s,t);
       if(W&&s<BLINK_ON&&!calib){let[gx,gy]=predict(feat);gx=Math.min(Math.max(gx,0),innerWidth);gy=Math.min(Math.max(gy,0),innerHeight);
-        gaze=gaze?[gaze[0]+SMOOTH*(gx-gaze[0]),gaze[1]+SMOOTH*(gy-gaze[1])]:[gx,gy];track()}
+        gaze=[fX(gx,t),fY(gy,t)];track()}
     }else{feat=null;if(!calib)st('No veo tu rostro — acércate o busca más luz')}
     if(calib)calStep();
   }
@@ -163,6 +182,7 @@ function track(){
   let best=null,bd=1e9;
   for(const w of words){const b=w.getBoundingClientRect();if(b.bottom<0||b.top>innerHeight)continue;
     const dx=Math.max(b.left-gaze[0],0,gaze[0]-b.right),dy=Math.max(b.top-gaze[1],0,gaze[1]-b.bottom),dd=dx+dy*2.2;if(dd<bd){bd=dd;best=w}}
+  if(best&&cur&&best!==cur){const b=cur.getBoundingClientRect(),dx=Math.max(b.left-gaze[0],0,gaze[0]-b.right),dy=Math.max(b.top-gaze[1],0,gaze[1]-b.bottom);if(bd>(dx+dy*2.2)*.6-4)best=cur}
   if(best)select(best);
   if(!busy)st('Mirando: '+(cur?cur.textContent:'—'));
   // bajar el texto al sostener la mirada en el borde inferior
@@ -172,21 +192,39 @@ function select(w){if(cur===w)return;cur?.classList.remove('on');cur=w;w.classLi
 function togglePause(){paused=!paused;$('bpause').textContent=paused?'Seguir':'Pausa';st(paused?'En pausa':'Reanudado')}
 $('bpause').onclick=togglePause;
 $('bcal').onclick=()=>startCal();
+let fs=+(store.get('lm_fs')||21);const setFs=v=>{fs=Math.min(34,Math.max(17,v));$('reader').style.fontSize=fs+'px';store.set('lm_fs',fs)};setFs(fs);
+$('bminus').onclick=()=>setFs(fs-2);$('bplus').onclick=()=>setFs(fs+2);
 $('bback').onclick=()=>{['bar','reader','dot','sheet'].forEach(i=>$(i).classList.add('hide'));$('setup').classList.remove('hide')};
 
 // ---- calibración ----
 function startCal(){
-  const m=.1,pts=[];for(let j=0;j<3;j++)for(let i=0;i<3;i++)pts.push([innerWidth*(m+(1-2*m)*i/2),innerHeight*(m+(1-2*m)*j/2)]);
-  calib={pts:[...pts,...pts.slice().reverse()],i:0,t:performance.now(),buf:[],F:[],T:[]};
-  $('cmsg').textContent='Sigue el punto naranja solo con los ojos. Mantén el celular quieto.';$('cal').classList.remove('hide');
+  const mx=.08,my=.12,pts=[];for(let j=0;j<4;j++){const row=[];for(let i=0;i<4;i++)row.push([innerWidth*(mx+(1-2*mx)*i/3),innerHeight*(my+(1-2*my)*j/3)]);pts.push(...(j%2?row.reverse():row))}
+  pts.push([innerWidth/2,innerHeight/2]);
+  const val=[[.3,.3],[.7,.35],[.35,.7],[.68,.66]].map(([a,b])=>[innerWidth*a,innerHeight*b]);
+  calib={pts,val,phase:'cal',i:0,t:performance.now(),buf:[],F:[],T:[],err:[]};corr=[];
+  $('cmsg').textContent='Sigue el punto naranja solo con los ojos (17 puntos). Mantén el celular quieto y la cara a la misma distancia.';$('cal').classList.remove('hide');
 }
+function robust(buf){if(buf.length<4)return null;const m=median(buf);
+  const d=buf.map(f=>Math.hypot(f[0]-m[0],f[1]-m[1])),cut=[...d].sort((a,b)=>a-b)[Math.floor(d.length*.7)];
+  return median(buf.filter((_,i)=>d[i]<=cut))}
 function calStep(){
-  const c=calib;if(c.i>=c.pts.length){$('cal').classList.add('hide');
-    if(c.F.length>=9){W=fit(c.F,c.T);gaze=null;st('Calibrado. Lee normalmente.')}else st('Calibración fallida: no se veía tu rostro. Toca Calibrar.');calib=null;return}
-  const[x,y]=c.pts[c.i],el=(performance.now()-c.t)/1000,r=Math.max(7,22-el*12),d=$('cdot');
-  d.style.cssText=`left:${x-r}px;top:${y-r}px;width:${2*r}px;height:${2*r}px`;
-  if(el>.8&&feat)c.buf.push(feat);
-  if(el>1.8){if(c.buf.length){c.F.push(median(c.buf));c.T.push([x,y])}c.buf=[];c.i++;c.t=performance.now()}
+  const c=calib,list=c.phase==='cal'?c.pts:c.val;
+  if(c.i>=list.length){
+    if(c.phase==='cal'){
+      if(c.F.length<10){$('cal').classList.add('hide');st('Calibración fallida: no se veía bien tu rostro. Toca Calibrar.');calib=null;return}
+      calF=c.F;calT=c.T;W=fit(calF,calT);c.phase='val';c.i=0;c.t=performance.now();$('cmsg').textContent='Comprobando precisión: mira los 4 puntos verdes.';return}
+    const e=c.err.length?c.err.reduce((a,b)=>a+b,0)/c.err.length:999;
+    c.vF.forEach((f,i)=>{calF.push(f);calT.push(c.val[i])});W=fit(calF,calT);
+    $('cal').classList.add('hide');calib=null;fX=oneEuro();fY=oneEuro();gaze=null;
+    const q=e<45?'Excelente':e<80?'Buena':e<130?'Regular — conviene recalibrar con mejor luz':'Baja — recalibra apoyando el celular';
+    st(`Precisión: ${q} (±${Math.round(e)} px)`);return}
+  if(!c.vF)c.vF=[];
+  const[x,y]=list[c.i],el=(performance.now()-c.t)/1000,r=Math.max(7,22-el*12),d=$('cdot');
+  d.style.cssText=`left:${x-r}px;top:${y-r}px;width:${2*r}px;height:${2*r}px;background:${c.phase==='val'?'#2bb673':'var(--acc)'}`;
+  if(el>.9&&feat&&blinkScore<.3)c.buf.push(feat);
+  if(el>2.1){const f=robust(c.buf);
+    if(f){if(c.phase==='cal'){c.F.push(f);c.T.push([x,y])}else{const[px,py]=predict(f);c.err.push(Math.hypot(px-x,py-y));c.vF.push(f)}}
+    c.buf=[];c.i++;c.t=performance.now()}
 }
 
 // ---- acciones ----
@@ -203,7 +241,7 @@ async function lookup(simple,termIn){
   const i=words.indexOf(cur),alts=[...new Set(words.slice(Math.max(0,i-4),i+5).map(w=>clean(w.textContent)).filter(w=>w.length>2&&w!==term))];
   const text=await explain(term,ctx,simple);
   $('sh').textContent=term;$('sp').textContent=text;
-  $('alts').innerHTML='';alts.forEach(a=>{const b=document.createElement('button');b.textContent=a;b.onclick=()=>lookup(simple,a);$('alts').append(b)});
+  $('alts').innerHTML='';alts.forEach(a=>{const b=document.createElement('button');b.textContent=a;b.onclick=()=>{const w=words.slice(Math.max(0,i-4),i+5).find(x=>clean(x.textContent)===a);if(w){learn(w);select(w)}lookup(simple,a)};$('alts').append(b)});
   $('sheet').classList.remove('hide');busy=false;st('2 parpadeos para cerrar');
 }
 $('sclose').onclick=()=>$('sheet').classList.add('hide');
