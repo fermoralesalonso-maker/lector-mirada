@@ -90,7 +90,7 @@ const BLINK_ON=.5,BMIN=.05,BMAX=.4,GAP=.65,LONG=1.2,SMOOTH=.22;
 const VER='0.10.14',CDN=`https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${VER}`;
 const MODEL='https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
 
-let blinkScore=0,lmk=null,video=$('cam'),feat=null,gaze=null,W=null,paused=false,busy=false,calib=null,words=[],cur=null,lastTs=-1,dwell=0;
+let blinkScore=0,base=.1,hist=[],lmk=null,video=$('cam'),feat=null,gaze=null,W=null,paused=false,busy=false,calib=null,words=[],cur=null,lastTs=-1,dwell=0;
 const st=t=>$('st').textContent=t;
 
 // ---- rasgos del ojo ----
@@ -132,8 +132,8 @@ function learn(w){if(!feat||!W)return;const b=w.getBoundingClientRect();corr.pus
 const median=arr=>arr[0].map((_,i)=>{const s=arr.map(r=>r[i]).sort((a,b)=>a-b);return s[s.length>>1]});
 
 // ---- parpadeos ----
-const blink={closed:null,list:[],fired:false,update(s,t){
-  if(s>BLINK_ON){if(this.closed===null){this.closed=t;this.fired=false}else if(!this.fired&&t-this.closed>LONG){this.fired=true;this.list=[];togglePause()}}
+const blink={closed:null,list:[],fired:false,update(s,t,on){
+  if(s>on){if(this.closed===null){this.closed=t;this.fired=false}else if(!this.fired&&t-this.closed>LONG){this.fired=true;this.list=[];togglePause()}}
   else{if(this.closed!==null){const d=t-this.closed;if(d>=BMIN&&d<=BMAX)this.list.push(t);this.closed=null}}
   if(this.list.length&&this.closed===null&&t-this.list.at(-1)>GAP){const n=this.list.length;this.list=[];if(n>=2)onBlinks(n)}}};
 
@@ -167,8 +167,10 @@ function loop(){
       feat=features(r.faceLandmarks[0],r.facialTransformationMatrixes?.[0]?.data);
       const bs={};r.faceBlendshapes[0].categories.forEach(c=>bs[c.categoryName]=c.score);
       const s=Math.min(bs.eyeBlinkLeft||0,bs.eyeBlinkRight||0),t=performance.now()/1000;blinkScore=s;
-      if(!calib)blink.update(s,t);
-      if(W&&s<BLINK_ON&&!calib){let[gx,gy]=predict(feat);gx=Math.min(Math.max(gx,0),innerWidth);gy=Math.min(Math.max(gy,0),innerHeight);
+      hist.push(s);if(hist.length>90)hist.shift();base=[...hist].sort((a,b)=>a-b)[Math.floor(hist.length*.4)];
+      const ON=Math.min(.92,Math.max(BLINK_ON,base+.3));
+      if(!calib)blink.update(s,t,ON);
+      if(W&&s<ON&&!calib){let[gx,gy]=predict(feat);gx=Math.min(Math.max(gx,0),innerWidth);gy=Math.min(Math.max(gy,0),innerHeight);
         gaze=[fX(gx,t),fY(gy,t)];track()}
     }else{feat=null;if(!calib)st('No veo tu rostro — acércate o busca más luz')}
     if(calib)calStep();
@@ -204,14 +206,14 @@ function startCal(){
   calib={pts,val,phase:'cal',i:0,t:performance.now(),buf:[],F:[],T:[],err:[]};corr=[];
   $('cmsg').textContent='Sigue el punto naranja solo con los ojos (17 puntos). Mantén el celular quieto y la cara a la misma distancia.';$('cal').classList.remove('hide');
 }
-function robust(buf){if(buf.length<4)return null;const m=median(buf);
+function robust(buf){if(buf.length<3)return null;const m=median(buf);
   const d=buf.map(f=>Math.hypot(f[0]-m[0],f[1]-m[1])),cut=[...d].sort((a,b)=>a-b)[Math.floor(d.length*.7)];
   return median(buf.filter((_,i)=>d[i]<=cut))}
 function calStep(){
   const c=calib,list=c.phase==='cal'?c.pts:c.val;
   if(c.i>=list.length){
     if(c.phase==='cal'){
-      if(c.F.length<10){$('cal').classList.add('hide');st('Calibración fallida: no se veía bien tu rostro. Toca Calibrar.');calib=null;return}
+      if(c.F.length<8){$('cal').classList.add('hide');st('Calibración fallida: no se veía bien tu rostro. Toca Calibrar.');calib=null;return}
       calF=c.F;calT=c.T;W=fit(calF,calT);c.phase='val';c.i=0;c.t=performance.now();$('cmsg').textContent='Comprobando precisión: mira los 4 puntos verdes.';return}
     const e=c.err.length?c.err.reduce((a,b)=>a+b,0)/c.err.length:999;
     c.vF.forEach((f,i)=>{calF.push(f);calT.push(c.val[i])});W=fit(calF,calT);
@@ -221,7 +223,7 @@ function calStep(){
   if(!c.vF)c.vF=[];
   const[x,y]=list[c.i],el=(performance.now()-c.t)/1000,r=Math.max(7,22-el*12),d=$('cdot');
   d.style.cssText=`left:${x-r}px;top:${y-r}px;width:${2*r}px;height:${2*r}px;background:${c.phase==='val'?'#2bb673':'var(--acc)'}`;
-  if(el>.9&&feat&&blinkScore<.3)c.buf.push(feat);
+  if(el>.9&&feat&&blinkScore<base+.2)c.buf.push(feat);
   if(el>2.1){const f=robust(c.buf);
     if(f){if(c.phase==='cal'){c.F.push(f);c.T.push([x,y])}else{const[px,py]=predict(f);c.err.push(Math.hypot(px-x,py-y));c.vF.push(f)}}
     c.buf=[];c.i++;c.t=performance.now()}
